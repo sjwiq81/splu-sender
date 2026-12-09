@@ -29,8 +29,7 @@ class RingHandler(logging.Handler):
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(message)s", datefmt="%H:%M:%S")
 logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
 rh = RingHandler(); rh.setFormatter(logging.Formatter("%(asctime)s | %(message)s", datefmt="%H:%M:%S"))
-log = logging.getLogger("MehranPanel")
-log.addHandler(rh)
+log = logging.getLogger("MehranPanel"); log.addHandler(rh)
 
 def save_config(cfg):
     with open(CONFIG_FILE, "w", encoding="utf-8") as f: json.dump(cfg, f, ensure_ascii=False, indent=2)
@@ -40,8 +39,7 @@ def load_config():
         with open(CONFIG_FILE, "r", encoding="utf-8") as f: return json.load(f)
     env_cfg = os.getenv("PANEL_CONFIG_JSON", "").strip()
     if env_cfg:
-        try:
-            data = json.loads(env_cfg); save_config(data); return data
+        try: data = json.loads(env_cfg); save_config(data); return data
         except Exception as e: log.warning("PANEL_CONFIG_JSON خطا: %s", e)
     save_config(DEFAULT_CONFIG)
     return json.loads(json.dumps(DEFAULT_CONFIG))
@@ -73,8 +71,7 @@ async def send_channel_post(client, target, src, mid, post_cache):
         await asyncio.wait_for(client.forward_messages(target, mid, from_peer=src), timeout=REQ_TIMEOUT)
         return
     except Exception as fw_exc:
-        if "NOT_SUPPORTED" not in str(fw_exc):
-            raise
+        if "NOT_SUPPORTED" not in str(fw_exc): raise
     key = (src, mid)
     post = post_cache.get(key)
     if not post:
@@ -85,15 +82,11 @@ async def send_channel_post(client, target, src, mid, post_cache):
         post = {"text": txt, "media": getattr(msg, "media", None)}
         post_cache[key] = post
     try:
-        if post["media"]:
-            await asyncio.wait_for(client.send_file(target, post["media"], caption=post["text"]), timeout=REQ_TIMEOUT)
-        elif post["text"]:
-            await asyncio.wait_for(client.send_message(target, post["text"]), timeout=REQ_TIMEOUT)
-        else:
-            raise ValueError("پست چنل خالی است")
+        if post["media"]: await asyncio.wait_for(client.send_file(target, post["media"], caption=post["text"]), timeout=REQ_TIMEOUT)
+        elif post["text"]: await asyncio.wait_for(client.send_message(target, post["text"]), timeout=REQ_TIMEOUT)
+        else: raise ValueError("پست چنل خالی است")
     except Exception:
-        post_cache.pop(key, None)
-        raise
+        post_cache.pop(key, None); raise
 
 class Engine:
     def __init__(self):
@@ -126,8 +119,7 @@ class Engine:
                 if not acc or not tasks: break
                 now = time.monotonic()
                 due = [t for t in tasks if now >= next_run.get(t["id"], 0)]
-                if not due:
-                    await asyncio.sleep(0.15); continue
+                if not due: await asyncio.sleep(0.15); continue
                 if client is None or not (callable(getattr(client, "is_connected", None)) and client.is_connected()):
                     await drop()
                     try:
@@ -150,10 +142,8 @@ class Engine:
                 for t in due:
                     tid = t["id"]; st = self.task_stats.setdefault(tid, {"sent": 0, "last_error": "None"})
                     targets_raw = [c["target"] for c in self.cfg["chats"]] if t["chat_id"] == "ALL" else ([chats[t["chat_id"]]] if t["chat_id"] in chats else [])
-                    if not targets_raw:
-                        st["last_error"] = "چت یافت نشد"; next_run[tid] = time.monotonic() + 10; continue
-                    idx = rot.get(tid, 0)
-                    target = parse_target(targets_raw[idx % len(targets_raw)])
+                    if not targets_raw: st["last_error"] = "چت یافت نشد"; next_run[tid] = time.monotonic() + 10; continue
+                    idx = rot.get(tid, 0); target = parse_target(targets_raw[idx % len(targets_raw)])
                     if target not in cached_peers:
                         try: await asyncio.wait_for(client.get_input_entity(target), timeout=10.0)
                         except Exception: pass
@@ -163,8 +153,7 @@ class Engine:
                             links = [ln.strip() for ln in t["content"].splitlines() if ln.strip()]
                             item = (random.choice(links) if t.get("random") else links[idx % len(links)]) if links else t["content"]
                             parsed = parse_post_link(item)
-                            if not parsed:
-                                st["last_error"] = "لینک نامعتبر"; next_run[tid] = time.monotonic() + 15; continue
+                            if not parsed: st["last_error"] = "لینک نامعتبر"; next_run[tid] = time.monotonic() + 15; continue
                             src, mid = parsed
                             if src not in cached_peers:
                                 try: await asyncio.wait_for(client.get_input_entity(src), timeout=10.0)
@@ -182,13 +171,10 @@ class Engine:
                                     except Exception: pass
                                     cached_peers.add(src)
                                 await send_channel_post(client, target, src, mid, post_cache)
-                            else:
-                                await asyncio.wait_for(client.send_message(target, item), timeout=REQ_TIMEOUT)
-                        else:
-                            await asyncio.wait_for(client.send_message(target, t["content"]), timeout=REQ_TIMEOUT)
+                            else: await asyncio.wait_for(client.send_message(target, item), timeout=REQ_TIMEOUT)
+                        else: await asyncio.wait_for(client.send_message(target, t["content"]), timeout=REQ_TIMEOUT)
                         rot[tid] = idx + 1; st["sent"] = st.get("sent", 0) + 1; st["last_error"] = "None"
-                        self.total_sent += 1; errs = 0
-                        base = max(float(t.get("interval", 3)), 0.2)
+                        self.total_sent += 1; errs = 0; base = max(float(t.get("interval", 3)), 0.2)
                         next_run[tid] = time.monotonic() + (base * random.uniform(0.85, 1.3) if t.get("random") else base)
                         log.info("[%s] ارسال #%d -> %s", acc["name"], self.total_sent, target)
                     except Exception as e:
@@ -238,54 +224,72 @@ async def handle_logout(_req): r = web.HTTPFound("/login"); r.del_cookie("mp_aut
 async def handle_home(_req): return web.Response(text=PANEL_HTML, content_type="text/html")
 async def api_state(_req): return web.json_response({"config": ENGINE.cfg, "status": {"total_sent": ENGINE.total_sent, "total_errors": ENGINE.total_errors, "tasks": ENGINE.task_stats, "logs": list(LIVE_LOGS)}})
 
+async def _drop_pending(lid):
+    e = PENDING_LOGINS.pop(lid, None)
+    if not e: return
+    if e.get("task") and not e["task"].done(): e["task"].cancel()
+    try: await e["client"].disconnect()
+    except Exception: pass
+
 async def api_phone_send(req):
     now = time.time()
-    for k in [k for k, v in PENDING_LOGINS.items() if now - v["ts"] > 300]:
-        try: await PENDING_LOGINS.pop(k)["client"].disconnect()
-        except Exception: pass
-    d = await req.json()
-    phone = norm_phone(d.get("phone", ""))
-    c = SoroushClient(StringSession())
-    try:
-        await asyncio.wait_for(c.connect(), timeout=25)
-        res = await asyncio.wait_for(c.send_code_request(phone), timeout=25)
-        lid = uuid.uuid4().hex[:10]
-        PENDING_LOGINS[lid] = {"client": c, "phone": phone, "hash": res.phone_code_hash, "name": d.get("name", "").strip(), "need_pw": False, "ts": now}
-        return web.json_response({"ok": True, "login_id": lid})
-    except Exception as e:
-        try: await c.disconnect()
-        except Exception: pass
-        return web.json_response({"ok": False, "error": str(e)})
+    for k in [k for k, v in list(PENDING_LOGINS.items()) if now - v["ts"] > 240]: await _drop_pending(k)
+    d = await req.json(); phone = norm_phone(d.get("phone", ""))
+    loop = asyncio.get_running_loop(); c = SoroushClient(StringSession()); lid = uuid.uuid4().hex[:10]
+    entry = {"client": c, "phone": phone, "name": d.get("name", "").strip(), "stage": "init", "code_fut": None, "pw_fut": None, "ts": now}
+    async def code_cb():
+        f = loop.create_future(); entry["code_fut"] = f; entry["stage"] = "need_code"
+        return await asyncio.wait_for(f, timeout=240)
+    async def pw_cb():
+        f = loop.create_future(); entry["pw_fut"] = f; entry["stage"] = "need_pw"
+        return await asyncio.wait_for(f, timeout=240)
+    entry["task"] = asyncio.create_task(c.start(phone=phone, code_callback=code_cb, password=pw_cb))
+    PENDING_LOGINS[lid] = entry
+    for _ in range(100):
+        await asyncio.sleep(0.2)
+        if entry["stage"] == "need_code": return web.json_response({"ok": True, "login_id": lid})
+        if entry["task"].done():
+            err = str(entry["task"].exception() or "ورود ناموفق"); await _drop_pending(lid)
+            return web.json_response({"ok": False, "error": err})
+    await _drop_pending(lid); return web.json_response({"ok": False, "error": "تایم‌اوت در ارسال کد"})
 
 async def api_phone_verify(req):
-    d = await req.json()
-    lid = d.get("login_id", "")
-    entry = PENDING_LOGINS.get(lid)
+    d = await req.json(); lid = d.get("login_id", ""); entry = PENDING_LOGINS.get(lid)
     if not entry: return web.json_response({"ok": False, "error": "نشست منقضی شد؛ دوباره کد بگیرید."})
     c, code, pw = entry["client"], (d.get("code") or "").strip(), d.get("password") or ""
+    old_cf, old_pf = entry.get("code_fut"), entry.get("pw_fut")
+    if entry["stage"] == "need_code" and old_cf and not old_cf.done():
+        if not code: return web.json_response({"ok": False, "error": "کد تایید را وارد کنید."})
+        old_cf.set_result(code)
+    elif entry["stage"] == "need_pw" and old_pf and not old_pf.done():
+        if not pw: return web.json_response({"ok": False, "error": "رمز دو مرحله‌ای را وارد کنید."})
+        old_pf.set_result(pw)
+    for _ in range(100):
+        await asyncio.sleep(0.2)
+        if entry["task"].done():
+            exc = entry["task"].exception()
+            if exc: await _drop_pending(lid); return web.json_response({"ok": False, "error": str(exc)})
+            break
+        if entry["stage"] == "need_pw" and entry.get("pw_fut") and not entry["pw_fut"].done():
+            if pw: entry["pw_fut"].set_result(pw)
+            else: return web.json_response({"ok": False, "error": "اکانت رمز دو مرحله‌ای دارد؛ رمز را وارد و دوباره تایید بزنید."})
+        if old_cf and entry.get("code_fut") is not old_cf and entry["stage"] == "need_code":
+            return web.json_response({"ok": False, "error": "کد اشتباه بود! کد صحیح را دوباره وارد کنید."})
+    if not entry["task"].done(): return web.json_response({"ok": False, "error": "تایم‌اوت در تایید"})
     try:
-        if not entry["need_pw"]:
-            try:
-                await asyncio.wait_for(c.sign_in(phone=entry["phone"], code=code, phone_code_hash=entry["hash"]), timeout=25)
-            except Exception as e:
-                if "password" in str(e).lower() or "SessionPasswordNeeded" in type(e).__name__:
-                    entry["need_pw"] = True
-                    if not pw: return web.json_response({"ok": False, "error": "اکانت رمز دو مرحله‌ای دارد؛ رمز را وارد و دوباره تایید بزنید."})
-                    await asyncio.wait_for(c.sign_in(password=pw), timeout=25)
-                else: raise
-        else:
-            await asyncio.wait_for(c.sign_in(password=pw), timeout=25)
         me = await asyncio.wait_for(c.get_me(), timeout=15)
-        try: sess = c.session.save()
-        except AttributeError: sess = str(c.session)
+        sess = StringSession.save(c.session) or c.session.save()
         name = entry["name"] or getattr(me, "first_name", "") or entry["phone"]
+        await _drop_pending(lid); await asyncio.sleep(0.5)
+        tc = SoroushClient(StringSession(sess.strip()))
+        await asyncio.wait_for(tc.connect(), timeout=20)
+        ok = await asyncio.wait_for(tc.is_user_authorized(), timeout=20)
+        await tc.disconnect()
+        if not ok: return web.json_response({"ok": False, "error": "سرور سروش سشن جدید را تایید نکرد (از get_session.py روی گوشی سشن بگیرید و دستی وارد کنید)."})
         ENGINE.cfg["accounts"].append({"id": uuid.uuid4().hex[:8], "name": name, "session": sess.strip()})
-        ENGINE.sync(); PENDING_LOGINS.pop(lid, None)
-        try: await c.disconnect()
-        except Exception: pass
-        return web.json_response({"ok": True, "name": name})
+        ENGINE.sync(); return web.json_response({"ok": True, "name": name})
     except Exception as e:
-        return web.json_response({"ok": False, "error": str(e)})
+        await _drop_pending(lid); return web.json_response({"ok": False, "error": str(e)})
 
 async def api_acc_dialogs(req):
     d = await req.json(); aid = d.get("account_id", "")
@@ -297,15 +301,12 @@ async def api_acc_dialogs(req):
         else:
             temp = SoroushClient(StringSession(acc["session"].strip()))
             await asyncio.wait_for(temp.connect(), timeout=25)
-            if not await asyncio.wait_for(temp.is_user_authorized(), timeout=20):
-                return web.json_response({"ok": False, "error": "سشن نامعتبر است!"})
+            if not await asyncio.wait_for(temp.is_user_authorized(), timeout=20): return web.json_response({"ok": False, "error": "سشن نامعتبر است!"})
             c = temp
         dlgs = await asyncio.wait_for(c.get_dialogs(limit=250), timeout=25)
         out = [{"id": str(x.id), "name": (x.name or "بدون نام").replace("\n", " "), "kind": "گروه" if x.is_group else ("کانال" if x.is_channel else "شخصی"), "order": 0 if x.is_group else (1 if x.is_channel else 2)} for x in dlgs]
-        out.sort(key=lambda i: i["order"])
-        return web.json_response({"ok": True, "dialogs": out})
-    except Exception as e:
-        return web.json_response({"ok": False, "error": str(e)})
+        out.sort(key=lambda i: i["order"]); return web.json_response({"ok": True, "dialogs": out})
+    except Exception as e: return web.json_response({"ok": False, "error": str(e)})
     finally:
         if temp:
             try: await temp.disconnect()
@@ -316,21 +317,17 @@ async def api_chats_bulk(req):
     for item in d.get("chats", []):
         tgt = str(item.get("target", "")).strip()
         if tgt and tgt not in existing:
-            ENGINE.cfg["chats"].append({"id": uuid.uuid4().hex[:8], "name": item.get("name", tgt), "target": tgt})
-            existing.add(tgt); added += 1
+            ENGINE.cfg["chats"].append({"id": uuid.uuid4().hex[:8], "name": item.get("name", tgt), "target": tgt}); existing.add(tgt); added += 1
     ENGINE.sync(); return web.json_response({"ok": True, "added": added})
 
 async def api_acc_add(req): d = await req.json(); ENGINE.cfg["accounts"].append({"id": uuid.uuid4().hex[:8], "name": d["name"], "session": d["session"]}); ENGINE.sync(); return web.json_response({"ok": True})
 async def api_acc_del(req):
     d = await req.json(); ENGINE.cfg["accounts"] = [a for a in ENGINE.cfg["accounts"] if a["id"] != d["id"]]
-    ENGINE.cfg["tasks"] = [t for t in ENGINE.cfg["tasks"] if t["account_id"] != d["id"]]
-    ENGINE.sync(); return web.json_response({"ok": True})
-
+    ENGINE.cfg["tasks"] = [t for t in ENGINE.cfg["tasks"] if t["account_id"] != d["id"]]; ENGINE.sync(); return web.json_response({"ok": True})
 async def api_chat_add(req): d = await req.json(); ENGINE.cfg["chats"].append({"id": uuid.uuid4().hex[:8], "name": d["name"], "target": d["target"]}); ENGINE.sync(); return web.json_response({"ok": True})
 async def api_chat_del(req):
     d = await req.json(); ENGINE.cfg["chats"] = [c for c in ENGINE.cfg["chats"] if c["id"] != d["id"]]
-    ENGINE.cfg["tasks"] = [t for t in ENGINE.cfg["tasks"] if t["chat_id"] != d["id"]]
-    ENGINE.sync(); return web.json_response({"ok": True})
+    ENGINE.cfg["tasks"] = [t for t in ENGINE.cfg["tasks"] if t["chat_id"] != d["id"]]; ENGINE.sync(); return web.json_response({"ok": True})
 
 async def api_task_add(req):
     d = await req.json(); cids = d.get("chat_ids") or ([d["chat_id"]] if d.get("chat_id") else [])
@@ -347,7 +344,6 @@ async def api_task_toggle(req):
     for t in ENGINE.cfg["tasks"]:
         if t["id"] == d["id"]: t["enabled"] = not t.get("enabled", False)
     ENGINE.sync(); return web.json_response({"ok": True})
-
 async def api_task_del(req): d = await req.json(); ENGINE.cfg["tasks"] = [t for t in ENGINE.cfg["tasks"] if t["id"] != d["id"]]; ENGINE.sync(); return web.json_response({"ok": True})
 async def api_task_all(req):
     d = await req.json()
