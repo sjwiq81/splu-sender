@@ -12,6 +12,7 @@ CONFIG_FILE = "panel_config.json"
 HOST, PORT = "0.0.0.0", int(os.getenv("PORT", 8080))
 REQ_TIMEOUT = 30.0
 LIVE_LOGS = collections.deque(maxlen=60)
+PENDING_LOGINS = {}
 
 DEFAULT_CONFIG = {
     "accounts": [],
@@ -23,33 +24,31 @@ DEFAULT_CONFIG = {
 }
 
 class RingHandler(logging.Handler):
-    def emit(self, record):
-        LIVE_LOGS.append(self.format(record))
+    def emit(self, record): LIVE_LOGS.append(self.format(record))
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(message)s", datefmt="%H:%M:%S")
-rh = RingHandler()
-rh.setFormatter(logging.Formatter("%(asctime)s | %(message)s", datefmt="%H:%M:%S"))
+rh = RingHandler(); rh.setFormatter(logging.Formatter("%(asctime)s | %(message)s", datefmt="%H:%M:%S"))
 logging.getLogger().addHandler(rh)
 log = logging.getLogger("MehranPanel")
 
 def save_config(cfg):
-    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    with open(CONFIG_FILE, "w", encoding="utf-8") as f: json.dump(cfg, f, ensure_ascii=False, indent=2)
 
 def load_config():
     if os.path.exists(CONFIG_FILE):
-        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
+        with open(CONFIG_FILE, "r", encoding="utf-8") as f: return json.load(f)
     env_cfg = os.getenv("PANEL_CONFIG_JSON", "").strip()
     if env_cfg:
         try:
-            data = json.loads(env_cfg)
-            save_config(data)
-            return data
-        except Exception as e:
-            log.warning("PANEL_CONFIG_JSON خطا: %s", e)
+            data = json.loads(env_cfg); save_config(data); return data
+        except Exception as e: log.warning("PANEL_CONFIG_JSON خطا: %s", e)
     save_config(DEFAULT_CONFIG)
     return json.loads(json.dumps(DEFAULT_CONFIG))
+
+def norm_phone(raw):
+    p = str(raw).strip().replace(" ", "").replace("-", "")
+    if p.startswith("09") and len(p) == 11: return "+98" + p[1:]
+    return "+" + p if p.startswith("98") and not p.startswith("+") else p
 
 def parse_target(t):
     s = str(t).strip()
@@ -71,7 +70,7 @@ def extract_flood_wait(exc):
 class Engine:
     def __init__(self):
         self.cfg = load_config()
-        self.workers, self.total_sent, self.total_errors, self.task_stats = {}, 0, 0, {}
+        self.workers, self.live_clients, self.total_sent, self.total_errors, self.task_stats = {}, {}, 0, 0, {}
 
     def sync(self):
         save_config(self.cfg)
@@ -87,11 +86,11 @@ class Engine:
         async def drop():
             nonlocal client, cached_peers
             cached_peers = set()
+            self.live_clients.pop(acc_id, None)
             if client is not None:
                 try: await asyncio.wait_for(client.disconnect(), timeout=8.0)
                 except Exception: pass
-                client = None
-                gc.collect()
+                client = None; gc.collect()
         try:
             while True:
                 acc = next((a for a in self.cfg["accounts"] if a["id"] == acc_id), None)
@@ -100,8 +99,7 @@ class Engine:
                 now = time.monotonic()
                 due = [t for t in tasks if now >= next_run.get(t["id"], 0)]
                 if not due:
-                    await asyncio.sleep(0.15)
-                    continue
+                    await asyncio.sleep(0.15); continue
                 if client is None or not (callable(getattr(client, "is_connected", None)) and client.is_connected()):
                     await drop()
                     try:
@@ -111,28 +109,21 @@ class Engine:
                         if not await asyncio.wait_for(client.is_user_authorized(), timeout=REQ_TIMEOUT):
                             for t in due: self.task_stats.setdefault(t["id"], {})["last_error"] = "سشن نامعتبر!"
                             log.error("[%s] سشن نامعتبر یا منقضی!", acc["name"])
-                            await drop()
-                            await asyncio.sleep(20)
-                            continue
+                            await drop(); await asyncio.sleep(20); continue
                         try: await asyncio.wait_for(client.get_dialogs(limit=150), timeout=REQ_TIMEOUT)
                         except Exception: pass
+                        self.live_clients[acc_id] = client
                         log.info("[%s] اتصال برقرار شد.", acc["name"])
                     except Exception as e:
                         for t in due: self.task_stats.setdefault(t["id"], {})["last_error"] = str(e)
-                        self.total_errors += 1
-                        log.error("[%s] خطا در اتصال: %s", acc["name"], e)
-                        await drop()
-                        await asyncio.sleep(5)
-                        continue
+                        self.total_errors += 1; log.error("[%s] خطا: %s", acc["name"], e)
+                        await drop(); await asyncio.sleep(5); continue
                 chats = {c["id"]: c["target"] for c in self.cfg["chats"]}
                 for t in due:
-                    tid = t["id"]
-                    st = self.task_stats.setdefault(tid, {"sent": 0, "last_error": "None"})
+                    tid = t["id"]; st = self.task_stats.setdefault(tid, {"sent": 0, "last_error": "None"})
                     targets_raw = [c["target"] for c in self.cfg["chats"]] if t["chat_id"] == "ALL" else ([chats[t["chat_id"]]] if t["chat_id"] in chats else [])
                     if not targets_raw:
-                        st["last_error"] = "چت یافت نشد"
-                        next_run[tid] = time.monotonic() + 10
-                        continue
+                        st["last_error"] = "چت یافت نشد"; next_run[tid] = time.monotonic() + 10; continue
                     idx = rot.get(tid, 0)
                     target = parse_target(targets_raw[idx % len(targets_raw)])
                     if target not in cached_peers:
@@ -141,11 +132,11 @@ class Engine:
                         cached_peers.add(target)
                     try:
                         if t["mode"] == "forward":
-                            parsed = parse_post_link(t["content"])
+                            links = [ln.strip() for ln in t["content"].splitlines() if ln.strip()]
+                            item = (random.choice(links) if t.get("random") else links[idx % len(links)]) if links else t["content"]
+                            parsed = parse_post_link(item)
                             if not parsed:
-                                st["last_error"] = "لینک نامعتبر"
-                                next_run[tid] = time.monotonic() + 15
-                                continue
+                                st["last_error"] = "لینک نامعتبر"; next_run[tid] = time.monotonic() + 15; continue
                             src, mid = parsed
                             if src not in cached_peers:
                                 try: await asyncio.wait_for(client.get_input_entity(src), timeout=10.0)
@@ -167,31 +158,21 @@ class Engine:
                                 await asyncio.wait_for(client.send_message(target, item), timeout=REQ_TIMEOUT)
                         else:
                             await asyncio.wait_for(client.send_message(target, t["content"]), timeout=REQ_TIMEOUT)
-                        rot[tid] = idx + 1
-                        st["sent"] = st.get("sent", 0) + 1
-                        st["last_error"] = "None"
-                        self.total_sent += 1
-                        errs = 0
+                        rot[tid] = idx + 1; st["sent"] = st.get("sent", 0) + 1; st["last_error"] = "None"
+                        self.total_sent += 1; errs = 0
                         base = max(float(t.get("interval", 3)), 0.2)
-                        delay = base * random.uniform(0.85, 1.3) if t.get("random") else base
-                        next_run[tid] = time.monotonic() + delay
+                        next_run[tid] = time.monotonic() + (base * random.uniform(0.85, 1.3) if t.get("random") else base)
                         log.info("[%s] ارسال #%d -> %s", acc["name"], self.total_sent, target)
                     except Exception as e:
-                        self.total_errors += 1
-                        st["last_error"] = str(e)
-                        errs += 1
-                        rot[tid] = idx + 1
+                        self.total_errors += 1; st["last_error"] = str(e); errs += 1; rot[tid] = idx + 1
                         fw = extract_flood_wait(e)
                         if fw:
                             log.warning("[%s] FloodWait: %ds", acc["name"], fw + 2)
                             for x in tasks: next_run[x["id"]] = time.monotonic() + fw + 2
                             break
-                        log.error("[%s] خطا: %s", acc["name"], e)
-                        next_run[tid] = time.monotonic() + 5
+                        log.error("[%s] خطا: %s", acc["name"], e); next_run[tid] = time.monotonic() + 5
                         if errs >= 3 or isinstance(e, (asyncio.TimeoutError, ConnectionError, OSError)):
-                            await drop()
-                            errs = 0
-                            break
+                            await drop(); errs = 0; break
                 if self.total_sent % 500 == 0 and self.total_sent > 0: gc.collect()
                 await asyncio.sleep(0.15)
         except asyncio.CancelledError: pass
@@ -225,64 +206,147 @@ async def handle_login(req):
         return r
     return web.Response(text=LOGIN_HTML.replace("__ERR__", '<div class="err">رمز اشتباه است!</div>'), content_type="text/html")
 
-async def handle_logout(_req):
-    r = web.HTTPFound("/login")
-    r.del_cookie("mp_auth")
-    return r
-
+async def handle_logout(_req): r = web.HTTPFound("/login"); r.del_cookie("mp_auth"); return r
 async def handle_home(_req): return web.Response(text=PANEL_HTML, content_type="text/html")
 async def api_state(_req): return web.json_response({"config": ENGINE.cfg, "status": {"total_sent": ENGINE.total_sent, "total_errors": ENGINE.total_errors, "tasks": ENGINE.task_stats, "logs": list(LIVE_LOGS)}})
+
+async def api_phone_send(req):
+    now = time.time()
+    for k in [k for k, v in PENDING_LOGINS.items() if now - v["ts"] > 300]:
+        try: await PENDING_LOGINS.pop(k)["client"].disconnect()
+        except Exception: pass
+    d = await req.json()
+    phone = norm_phone(d.get("phone", ""))
+    c = SoroushClient(StringSession())
+    try:
+        await asyncio.wait_for(c.connect(), timeout=25)
+        res = await asyncio.wait_for(c.send_code_request(phone), timeout=25)
+        lid = uuid.uuid4().hex[:10]
+        PENDING_LOGINS[lid] = {"client": c, "phone": phone, "hash": res.phone_code_hash, "name": d.get("name", "").strip(), "need_pw": False, "ts": now}
+        return web.json_response({"ok": True, "login_id": lid})
+    except Exception as e:
+        try: await c.disconnect()
+        except Exception: pass
+        return web.json_response({"ok": False, "error": str(e)})
+
+async def api_phone_verify(req):
+    d = await req.json()
+    lid = d.get("login_id", "")
+    entry = PENDING_LOGINS.get(lid)
+    if not entry: return web.json_response({"ok": False, "error": "نشست منقضی شد؛ دوباره کد بگیرید."})
+    c, code, pw = entry["client"], (d.get("code") or "").strip(), d.get("password") or ""
+    try:
+        if not entry["need_pw"]:
+            try:
+                await asyncio.wait_for(c.sign_in(phone=entry["phone"], code=code, phone_code_hash=entry["hash"]), timeout=25)
+            except Exception as e:
+                if "password" in str(e).lower() or "SessionPasswordNeeded" in type(e).__name__:
+                    entry["need_pw"] = True
+                    if not pw: return web.json_response({"ok": False, "error": "اکانت رمز دو مرحله‌ای دارد؛ رمز را وارد و دوباره تایید بزنید."})
+                    await asyncio.wait_for(c.sign_in(password=pw), timeout=25)
+                else: raise
+        else:
+            await asyncio.wait_for(c.sign_in(password=pw), timeout=25)
+        me = await asyncio.wait_for(c.get_me(), timeout=15)
+        try: sess = c.session.save()
+        except AttributeError: sess = str(c.session)
+        name = entry["name"] or getattr(me, "first_name", "") or entry["phone"]
+        ENGINE.cfg["accounts"].append({"id": uuid.uuid4().hex[:8], "name": name, "session": sess.strip()})
+        ENGINE.sync()
+        PENDING_LOGINS.pop(lid, None)
+        try: await c.disconnect()
+        except Exception: pass
+        return web.json_response({"ok": True, "name": name})
+    except Exception as e:
+        return web.json_response({"ok": False, "error": str(e)})
+
+async def api_acc_dialogs(req):
+    d = await req.json()
+    aid = d.get("account_id", "")
+    acc = next((a for a in ENGINE.cfg["accounts"] if a["id"] == aid), None)
+    if not acc: return web.json_response({"ok": False, "error": "اکانت یافت نشد"})
+    live = ENGINE.live_clients.get(aid)
+    temp = None
+    try:
+        if live and callable(getattr(live, "is_connected", None)) and live.is_connected():
+            c = live
+        else:
+            temp = SoroushClient(StringSession(acc["session"].strip()))
+            await asyncio.wait_for(temp.connect(), timeout=25)
+            if not await asyncio.wait_for(temp.is_user_authorized(), timeout=20):
+                return web.json_response({"ok": False, "error": "سشن نامعتبر است!"})
+            c = temp
+        dlgs = await asyncio.wait_for(c.get_dialogs(limit=250), timeout=25)
+        out = [{"id": str(x.id), "name": (x.name or "بدون نام").replace("\n", " "), "kind": "گروه" if x.is_group else ("کانال" if x.is_channel else "شخصی"), "order": 0 if x.is_group else (1 if x.is_channel else 2)} for x in dlgs]
+        out.sort(key=lambda i: i["order"])
+        return web.json_response({"ok": True, "dialogs": out})
+    except Exception as e:
+        return web.json_response({"ok": False, "error": str(e)})
+    finally:
+        if temp:
+            try: await temp.disconnect()
+            except Exception: pass
+
+async def api_chats_bulk(req):
+    d = await req.json()
+    existing = {str(c["target"]).strip() for c in ENGINE.cfg["chats"]}
+    added = 0
+    for item in d.get("chats", []):
+        tgt = str(item.get("target", "")).strip()
+        if tgt and tgt not in existing:
+            ENGINE.cfg["chats"].append({"id": uuid.uuid4().hex[:8], "name": item.get("name", tgt), "target": tgt})
+            existing.add(tgt); added += 1
+    ENGINE.sync()
+    return web.json_response({"ok": True, "added": added})
 
 async def api_acc_add(req):
     d = await req.json()
     ENGINE.cfg["accounts"].append({"id": uuid.uuid4().hex[:8], "name": d["name"], "session": d["session"]})
-    ENGINE.sync()
-    return web.json_response({"ok": True})
+    ENGINE.sync(); return web.json_response({"ok": True})
 
 async def api_acc_del(req):
     d = await req.json()
     ENGINE.cfg["accounts"] = [a for a in ENGINE.cfg["accounts"] if a["id"] != d["id"]]
     ENGINE.cfg["tasks"] = [t for t in ENGINE.cfg["tasks"] if t["account_id"] != d["id"]]
-    ENGINE.sync()
-    return web.json_response({"ok": True})
+    ENGINE.sync(); return web.json_response({"ok": True})
 
 async def api_chat_add(req):
     d = await req.json()
     ENGINE.cfg["chats"].append({"id": uuid.uuid4().hex[:8], "name": d["name"], "target": d["target"]})
-    ENGINE.sync()
-    return web.json_response({"ok": True})
+    ENGINE.sync(); return web.json_response({"ok": True})
 
 async def api_chat_del(req):
     d = await req.json()
     ENGINE.cfg["chats"] = [c for c in ENGINE.cfg["chats"] if c["id"] != d["id"]]
     ENGINE.cfg["tasks"] = [t for t in ENGINE.cfg["tasks"] if t["chat_id"] != d["id"]]
-    ENGINE.sync()
-    return web.json_response({"ok": True})
+    ENGINE.sync(); return web.json_response({"ok": True})
 
 async def api_task_add(req):
     d = await req.json()
-    ENGINE.cfg["tasks"].append({"id": uuid.uuid4().hex[:8], "account_id": d["account_id"], "chat_id": d["chat_id"], "mode": d["mode"], "content": d["content"], "interval": float(d.get("interval", 3)), "random": bool(d.get("random", False)), "enabled": True})
-    ENGINE.sync()
-    return web.json_response({"ok": True})
+    cids = d.get("chat_ids") or ([d["chat_id"]] if d.get("chat_id") else [])
+    iv, rnd = float(d.get("interval", 3)), bool(d.get("random", False))
+    for cid in cids:
+        if d.get("send_text") and d.get("text_content"):
+            ENGINE.cfg["tasks"].append({"id": uuid.uuid4().hex[:8], "account_id": d["account_id"], "chat_id": cid, "mode": "spam" if d.get("split_text") else "text", "content": d["text_content"], "interval": iv, "random": rnd, "enabled": True})
+        if d.get("send_forward") and d.get("forward_content"):
+            ENGINE.cfg["tasks"].append({"id": uuid.uuid4().hex[:8], "account_id": d["account_id"], "chat_id": cid, "mode": "forward", "content": d["forward_content"], "interval": iv, "random": rnd, "enabled": True})
+    ENGINE.sync(); return web.json_response({"ok": True})
 
 async def api_task_toggle(req):
     d = await req.json()
     for t in ENGINE.cfg["tasks"]:
         if t["id"] == d["id"]: t["enabled"] = not t.get("enabled", False)
-    ENGINE.sync()
-    return web.json_response({"ok": True})
+    ENGINE.sync(); return web.json_response({"ok": True})
 
 async def api_task_del(req):
     d = await req.json()
     ENGINE.cfg["tasks"] = [t for t in ENGINE.cfg["tasks"] if t["id"] != d["id"]]
-    ENGINE.sync()
-    return web.json_response({"ok": True})
+    ENGINE.sync(); return web.json_response({"ok": True})
 
 async def api_task_all(req):
     d = await req.json()
     for t in ENGINE.cfg["tasks"]: t["enabled"] = bool(d.get("enabled"))
-    ENGINE.sync()
-    return web.json_response({"ok": True})
+    ENGINE.sync(); return web.json_response({"ok": True})
 
 def _bundle_files():
     out = {}
@@ -292,39 +356,21 @@ def _bundle_files():
     out["panel_config.json"] = json.dumps(ENGINE.cfg, ensure_ascii=False, indent=2)
     return out
 
-async def api_ssh(req):
-    d = await req.json()
-    return web.json_response(await ssh_install(d["host"], d.get("port", 22), d["user"], d["password"], PANEL_PASS, _bundle_files()))
-
-async def api_ftp(req):
-    d = await req.json()
-    return web.json_response(await ftp_upload(d["host"], d.get("port", 21), d["user"], d["password"], d.get("remote_dir", ""), _bundle_files()))
-
-async def api_pipeline(req):
-    d = await req.json()
-    cfg_json = json.dumps(ENGINE.cfg, ensure_ascii=False)
-    return web.json_response(await deploy_full_pipeline(d["gh_token"], d["repo"], d.get("rw_token", ""), d.get("project_id", ""), d.get("cron_key", ""), PANEL_PASS, cfg_json, _bundle_files()))
+async def api_ssh(req): d = await req.json(); return web.json_response(await ssh_install(d["host"], d.get("port", 22), d["user"], d["password"], PANEL_PASS, _bundle_files()))
+async def api_ftp(req): d = await req.json(); return web.json_response(await ftp_upload(d["host"], d.get("port", 21), d["user"], d["password"], d.get("remote_dir", ""), _bundle_files()))
+async def api_pipeline(req): d = await req.json(); return web.json_response(await deploy_full_pipeline(d["gh_token"], d["repo"], d.get("rw_token", ""), d.get("project_id", ""), d.get("cron_key", ""), PANEL_PASS, json.dumps(ENGINE.cfg, ensure_ascii=False), _bundle_files()))
 
 async def api_railway(req):
-    d = await req.json()
-    tok, act = d.get("token", ""), d.get("action")
-    if act == "list":
-        return web.json_response(await railway_gql(tok, "query { projects { edges { node { id name environments { edges { node { id name } } } services { edges { node { id name } } } } } } }"))
-    if act == "sync":
-        return web.json_response(await railway_gql(tok, "mutation($input: VariableUpsertInput!) { variableUpsert(input: $input) }", {"input": {"projectId": d["projectId"], "environmentId": d["environmentId"], "serviceId": d["serviceId"], "name": "PANEL_CONFIG_JSON", "value": json.dumps(ENGINE.cfg, ensure_ascii=False)}}))
-    if act == "redeploy":
-        return web.json_response(await railway_gql(tok, "mutation($environmentId: String!, $serviceId: String!) { serviceInstanceRedeploy(environmentId: $environmentId, serviceId: $serviceId) }", {"environmentId": d["environmentId"], "serviceId": d["serviceId"]}))
+    d = await req.json(); tok, act = d.get("token", ""), d.get("action")
+    if act == "list": return web.json_response(await railway_gql(tok, "query { projects { edges { node { id name environments { edges { node { id name } } } services { edges { node { id name } } } } } } }"))
+    if act == "sync": return web.json_response(await railway_gql(tok, "mutation($input: VariableUpsertInput!) { variableUpsert(input: $input) }", {"input": {"projectId": d["projectId"], "environmentId": d["environmentId"], "serviceId": d["serviceId"], "name": "PANEL_CONFIG_JSON", "value": json.dumps(ENGINE.cfg, ensure_ascii=False)}}))
+    if act == "redeploy": return web.json_response(await railway_gql(tok, "mutation($environmentId: String!, $serviceId: String!) { serviceInstanceRedeploy(environmentId: $environmentId, serviceId: $serviceId) }", {"environmentId": d["environmentId"], "serviceId": d["serviceId"]}))
     return web.json_response({"ok": False, "error": "نامعتبر"})
 
-async def api_backup(_req):
-    return web.Response(text=json.dumps(ENGINE.cfg, ensure_ascii=False, indent=2), headers={"Content-Disposition": 'attachment; filename="panel_config.json"'}, content_type="application/json")
-
+async def api_backup(_req): return web.Response(text=json.dumps(ENGINE.cfg, ensure_ascii=False, indent=2), headers={"Content-Disposition": 'attachment; filename="panel_config.json"'}, content_type="application/json")
 async def api_import(req):
     d = await req.json()
-    if all(k in d for k in ("accounts", "chats", "tasks")):
-        ENGINE.cfg = d
-        ENGINE.sync()
-        return web.json_response({"ok": True})
+    if all(k in d for k in ("accounts", "chats", "tasks")): ENGINE.cfg = d; ENGINE.sync(); return web.json_response({"ok": True})
     return web.json_response({"error": "invalid"}, status=400)
 
 async def on_startup(_app): ENGINE.sync()
@@ -332,29 +378,17 @@ async def on_cleanup(_app):
     for w in ENGINE.workers.values(): w.cancel()
 
 app = web.Application(middlewares=[auth_mw])
-app.on_startup.append(on_startup)
-app.on_cleanup.append(on_cleanup)
-app.router.add_get("/health", handle_health)
-app.router.add_get("/manifest.json", handle_manifest)
-app.router.add_get("/icon.svg", handle_icon)
-app.router.add_route("*", "/login", handle_login)
-app.router.add_get("/logout", handle_logout)
-app.router.add_get("/", handle_home)
+app.on_startup.append(on_startup); app.on_cleanup.append(on_cleanup)
+app.router.add_get("/health", handle_health); app.router.add_get("/manifest.json", handle_manifest); app.router.add_get("/icon.svg", handle_icon)
+app.router.add_route("*", "/login", handle_login); app.router.add_get("/logout", handle_logout); app.router.add_get("/", handle_home)
 app.router.add_get("/api/state", api_state)
-app.router.add_post("/api/account/add", api_acc_add)
-app.router.add_post("/api/account/del", api_acc_del)
-app.router.add_post("/api/chat/add", api_chat_add)
-app.router.add_post("/api/chat/del", api_chat_del)
-app.router.add_post("/api/task/add", api_task_add)
-app.router.add_post("/api/task/toggle", api_task_toggle)
-app.router.add_post("/api/task/del", api_task_del)
-app.router.add_post("/api/task/all", api_task_all)
-app.router.add_post("/api/ssh/install", api_ssh)
-app.router.add_post("/api/ftp/upload", api_ftp)
-app.router.add_post("/api/pipeline", api_pipeline)
-app.router.add_post("/api/railway", api_railway)
-app.router.add_get("/api/backup", api_backup)
-app.router.add_post("/api/import", api_import)
+app.router.add_post("/api/login_phone/send", api_phone_send); app.router.add_post("/api/login_phone/verify", api_phone_verify)
+app.router.add_post("/api/account/dialogs", api_acc_dialogs); app.router.add_post("/api/chats/bulk_add", api_chats_bulk)
+app.router.add_post("/api/account/add", api_acc_add); app.router.add_post("/api/account/del", api_acc_del)
+app.router.add_post("/api/chat/add", api_chat_add); app.router.add_post("/api/chat/del", api_chat_del)
+app.router.add_post("/api/task/add", api_task_add); app.router.add_post("/api/task/toggle", api_task_toggle); app.router.add_post("/api/task/del", api_task_del); app.router.add_post("/api/task/all", api_task_all)
+app.router.add_post("/api/ssh/install", api_ssh); app.router.add_post("/api/ftp/upload", api_ftp); app.router.add_post("/api/pipeline", api_pipeline); app.router.add_post("/api/railway", api_railway)
+app.router.add_get("/api/backup", api_backup); app.router.add_post("/api/import", api_import)
 
 if __name__ == "__main__":
     web.run_app(app, host=HOST, port=PORT)
