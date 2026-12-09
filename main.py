@@ -27,9 +27,10 @@ class RingHandler(logging.Handler):
     def emit(self, record): LIVE_LOGS.append(self.format(record))
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(message)s", datefmt="%H:%M:%S")
+logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
 rh = RingHandler(); rh.setFormatter(logging.Formatter("%(asctime)s | %(message)s", datefmt="%H:%M:%S"))
-logging.getLogger().addHandler(rh)
 log = logging.getLogger("MehranPanel")
+log.addHandler(rh)
 
 def save_config(cfg):
     with open(CONFIG_FILE, "w", encoding="utf-8") as f: json.dump(cfg, f, ensure_ascii=False, indent=2)
@@ -67,6 +68,33 @@ def extract_flood_wait(exc):
     m = re.search(r"FLOOD_WAIT_(\d+)|wait of (\d+) seconds", str(exc), re.I)
     return int(m.group(1) or m.group(2)) if m else None
 
+async def send_channel_post(client, target, src, mid, post_cache):
+    try:
+        await asyncio.wait_for(client.forward_messages(target, mid, from_peer=src), timeout=REQ_TIMEOUT)
+        return
+    except Exception as fw_exc:
+        if "NOT_SUPPORTED" not in str(fw_exc):
+            raise
+    key = (src, mid)
+    post = post_cache.get(key)
+    if not post:
+        msg = await asyncio.wait_for(client.get_messages(src, ids=mid), timeout=REQ_TIMEOUT)
+        if isinstance(msg, list): msg = msg[0] if msg else None
+        if not msg: raise ValueError("پست چنل پیدا نشد (اکانت باید عضو چنل باشد)")
+        txt = getattr(msg, "raw_text", None) or getattr(msg, "text", None) or getattr(msg, "message", None) or ""
+        post = {"text": txt, "media": getattr(msg, "media", None)}
+        post_cache[key] = post
+    try:
+        if post["media"]:
+            await asyncio.wait_for(client.send_file(target, post["media"], caption=post["text"]), timeout=REQ_TIMEOUT)
+        elif post["text"]:
+            await asyncio.wait_for(client.send_message(target, post["text"]), timeout=REQ_TIMEOUT)
+        else:
+            raise ValueError("پست چنل خالی است")
+    except Exception:
+        post_cache.pop(key, None)
+        raise
+
 class Engine:
     def __init__(self):
         self.cfg = load_config()
@@ -82,10 +110,10 @@ class Engine:
                 self.workers[aid] = asyncio.create_task(self.account_loop(aid))
 
     async def account_loop(self, acc_id):
-        client, next_run, errs, cached_peers, rot = None, {}, 0, set(), {}
+        client, next_run, errs, cached_peers, rot, post_cache = None, {}, 0, set(), {}, {}
         async def drop():
-            nonlocal client, cached_peers
-            cached_peers = set()
+            nonlocal client, cached_peers, post_cache
+            cached_peers = set(); post_cache = {}
             self.live_clients.pop(acc_id, None)
             if client is not None:
                 try: await asyncio.wait_for(client.disconnect(), timeout=8.0)
@@ -142,7 +170,7 @@ class Engine:
                                 try: await asyncio.wait_for(client.get_input_entity(src), timeout=10.0)
                                 except Exception: pass
                                 cached_peers.add(src)
-                            await asyncio.wait_for(client.forward_messages(target, mid, from_peer=src), timeout=REQ_TIMEOUT)
+                            await send_channel_post(client, target, src, mid, post_cache)
                         elif t["mode"] == "spam":
                             lines = [ln.strip() for ln in t["content"].splitlines() if ln.strip()]
                             item = (random.choice(lines) if t.get("random") else lines[idx % len(lines)]) if lines else t["content"]
@@ -153,7 +181,7 @@ class Engine:
                                     try: await asyncio.wait_for(client.get_input_entity(src), timeout=10.0)
                                     except Exception: pass
                                     cached_peers.add(src)
-                                await asyncio.wait_for(client.forward_messages(target, mid, from_peer=src), timeout=REQ_TIMEOUT)
+                                await send_channel_post(client, target, src, mid, post_cache)
                             else:
                                 await asyncio.wait_for(client.send_message(target, item), timeout=REQ_TIMEOUT)
                         else:
@@ -252,8 +280,7 @@ async def api_phone_verify(req):
         except AttributeError: sess = str(c.session)
         name = entry["name"] or getattr(me, "first_name", "") or entry["phone"]
         ENGINE.cfg["accounts"].append({"id": uuid.uuid4().hex[:8], "name": name, "session": sess.strip()})
-        ENGINE.sync()
-        PENDING_LOGINS.pop(lid, None)
+        ENGINE.sync(); PENDING_LOGINS.pop(lid, None)
         try: await c.disconnect()
         except Exception: pass
         return web.json_response({"ok": True, "name": name})
@@ -261,15 +288,12 @@ async def api_phone_verify(req):
         return web.json_response({"ok": False, "error": str(e)})
 
 async def api_acc_dialogs(req):
-    d = await req.json()
-    aid = d.get("account_id", "")
+    d = await req.json(); aid = d.get("account_id", "")
     acc = next((a for a in ENGINE.cfg["accounts"] if a["id"] == aid), None)
     if not acc: return web.json_response({"ok": False, "error": "اکانت یافت نشد"})
-    live = ENGINE.live_clients.get(aid)
-    temp = None
+    live = ENGINE.live_clients.get(aid); temp = None
     try:
-        if live and callable(getattr(live, "is_connected", None)) and live.is_connected():
-            c = live
+        if live and callable(getattr(live, "is_connected", None)) and live.is_connected(): c = live
         else:
             temp = SoroushClient(StringSession(acc["session"].strip()))
             await asyncio.wait_for(temp.connect(), timeout=25)
@@ -288,42 +312,28 @@ async def api_acc_dialogs(req):
             except Exception: pass
 
 async def api_chats_bulk(req):
-    d = await req.json()
-    existing = {str(c["target"]).strip() for c in ENGINE.cfg["chats"]}
-    added = 0
+    d = await req.json(); existing = {str(c["target"]).strip() for c in ENGINE.cfg["chats"]}; added = 0
     for item in d.get("chats", []):
         tgt = str(item.get("target", "")).strip()
         if tgt and tgt not in existing:
             ENGINE.cfg["chats"].append({"id": uuid.uuid4().hex[:8], "name": item.get("name", tgt), "target": tgt})
             existing.add(tgt); added += 1
-    ENGINE.sync()
-    return web.json_response({"ok": True, "added": added})
+    ENGINE.sync(); return web.json_response({"ok": True, "added": added})
 
-async def api_acc_add(req):
-    d = await req.json()
-    ENGINE.cfg["accounts"].append({"id": uuid.uuid4().hex[:8], "name": d["name"], "session": d["session"]})
-    ENGINE.sync(); return web.json_response({"ok": True})
-
+async def api_acc_add(req): d = await req.json(); ENGINE.cfg["accounts"].append({"id": uuid.uuid4().hex[:8], "name": d["name"], "session": d["session"]}); ENGINE.sync(); return web.json_response({"ok": True})
 async def api_acc_del(req):
-    d = await req.json()
-    ENGINE.cfg["accounts"] = [a for a in ENGINE.cfg["accounts"] if a["id"] != d["id"]]
+    d = await req.json(); ENGINE.cfg["accounts"] = [a for a in ENGINE.cfg["accounts"] if a["id"] != d["id"]]
     ENGINE.cfg["tasks"] = [t for t in ENGINE.cfg["tasks"] if t["account_id"] != d["id"]]
     ENGINE.sync(); return web.json_response({"ok": True})
 
-async def api_chat_add(req):
-    d = await req.json()
-    ENGINE.cfg["chats"].append({"id": uuid.uuid4().hex[:8], "name": d["name"], "target": d["target"]})
-    ENGINE.sync(); return web.json_response({"ok": True})
-
+async def api_chat_add(req): d = await req.json(); ENGINE.cfg["chats"].append({"id": uuid.uuid4().hex[:8], "name": d["name"], "target": d["target"]}); ENGINE.sync(); return web.json_response({"ok": True})
 async def api_chat_del(req):
-    d = await req.json()
-    ENGINE.cfg["chats"] = [c for c in ENGINE.cfg["chats"] if c["id"] != d["id"]]
+    d = await req.json(); ENGINE.cfg["chats"] = [c for c in ENGINE.cfg["chats"] if c["id"] != d["id"]]
     ENGINE.cfg["tasks"] = [t for t in ENGINE.cfg["tasks"] if t["chat_id"] != d["id"]]
     ENGINE.sync(); return web.json_response({"ok": True})
 
 async def api_task_add(req):
-    d = await req.json()
-    cids = d.get("chat_ids") or ([d["chat_id"]] if d.get("chat_id") else [])
+    d = await req.json(); cids = d.get("chat_ids") or ([d["chat_id"]] if d.get("chat_id") else [])
     iv, rnd = float(d.get("interval", 3)), bool(d.get("random", False))
     for cid in cids:
         if d.get("send_text") and d.get("text_content"):
@@ -338,11 +348,7 @@ async def api_task_toggle(req):
         if t["id"] == d["id"]: t["enabled"] = not t.get("enabled", False)
     ENGINE.sync(); return web.json_response({"ok": True})
 
-async def api_task_del(req):
-    d = await req.json()
-    ENGINE.cfg["tasks"] = [t for t in ENGINE.cfg["tasks"] if t["id"] != d["id"]]
-    ENGINE.sync(); return web.json_response({"ok": True})
-
+async def api_task_del(req): d = await req.json(); ENGINE.cfg["tasks"] = [t for t in ENGINE.cfg["tasks"] if t["id"] != d["id"]]; ENGINE.sync(); return web.json_response({"ok": True})
 async def api_task_all(req):
     d = await req.json()
     for t in ENGINE.cfg["tasks"]: t["enabled"] = bool(d.get("enabled"))
