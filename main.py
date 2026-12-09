@@ -58,7 +58,7 @@ def parse_target(t):
 def parse_post_link(url):
     u = str(url).strip().split("?")[0].rstrip("/")
     m = re.search(r"(?:splus\.ir|sapp\.ir)/c/(\d+)/(\d+)$", u, re.I)
-    if m: return int(f"-100{int(m.group(1))}"), int(m.group(2))
+    if m: return -(1000000000000 + int(m.group(1))), int(m.group(2))
     m = re.search(r"(?:splus\.ir|sapp\.ir)/([A-Za-z0-9_]+)/(\d+)$", u, re.I)
     return (m.group(1), int(m.group(2))) if m else None
 
@@ -138,7 +138,7 @@ class Engine:
                             for t in due: self.task_stats.setdefault(t["id"], {})["last_error"] = "سشن نامعتبر!"
                             log.error("[%s] سشن نامعتبر یا منقضی!", acc["name"])
                             await drop(); await asyncio.sleep(20); continue
-                        try: await asyncio.wait_for(client.get_dialogs(limit=150), timeout=REQ_TIMEOUT)
+                        try: await asyncio.wait_for(client.get_dialogs(limit=300), timeout=REQ_TIMEOUT)
                         except Exception: pass
                         self.live_clients[acc_id] = client
                         log.info("[%s] اتصال برقرار شد.", acc["name"])
