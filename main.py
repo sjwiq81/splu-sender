@@ -201,7 +201,7 @@ ENGINE = Engine()
 
 def is_authed(req):
     tok = req.cookies.get("mp_auth", "")
-    return bool(tok) and hmac.compare_digest(tok, AUTH_TOKEN)
+    return bool(tok) and hmac.compare_digest(tok.encode("utf-8"), AUTH_TOKEN.encode("utf-8"))
 
 @web.middleware
 async def auth_mw(req, handler):
@@ -218,7 +218,8 @@ async def handle_icon(_req): return web.Response(text='<svg xmlns="http://www.w3
 async def handle_login(req):
     if req.method == "GET": return web.Response(text=LOGIN_HTML.replace("__ERR__", ""), content_type="text/html")
     form = urllib.parse.parse_qs(await req.text(), keep_blank_values=True)
-    if hmac.compare_digest((form.get("password") or [""])[0], PANEL_PASS):
+    pwd = (form.get("password") or [""])[0]
+    if hmac.compare_digest(pwd.encode("utf-8"), PANEL_PASS.encode("utf-8")):
         r = web.HTTPFound("/")
         r.set_cookie("mp_auth", AUTH_TOKEN, httponly=True, max_age=86400 * 30, samesite="Lax")
         return r
